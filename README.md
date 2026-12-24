@@ -1,6 +1,35 @@
 # private-rag
 RAG with focus on working with private data
 
+Quick start:
+  1. Ensure Ollama is running locally (https://ollama.com)
+
+  2. Pull models:
+
+  ```
+   ollama pull qwen3:8b
+   ollama pull bge-m3
+  ```
+    
+  3. Install dependencies:
+
+  ```
+   pip install langchain langchain-community langchain-chroma langchain-ollama chromadb pypdf
+  ```
+    
+4. Drop your PDFs into ./data and run :
+
+    ```
+   python rag_demo.py
+    ```
+
+  5. Anytime you add, update, or remove PDFs, rebuild the index:
+
+    ```
+   python rag_demo.py --rebuild
+    ```
+
+
 Example: 
 Q: What is the maximum temperature excursion for Compound X-102, and who must be notified?
 ------------------------------------------------------------
