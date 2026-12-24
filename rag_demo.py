@@ -11,9 +11,9 @@ Quick start:
        ollama pull bge-m3
   3. Install dependencies:
        pip install langchain langchain-community langchain-chroma langchain-ollama chromadb pypdf
-  4. Run once to create the ./pdfs folder:
+  4. Run once to create the ./data folder:
        python pharma_rag_demo.py
-  5. Drop your PDFs into ./pdfs and run again:
+  5. Drop your PDFs into ./data and run again:
        python pharma_rag_demo.py
   6. Anytime you add, update, or remove PDFs, rebuild the index:
        python pharma_rag_demo.py --rebuild
@@ -33,7 +33,7 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # Configuration
-PDF_FOLDER = Path("./pdfs")
+PDF_FOLDER = Path("./data")
 CHROMA_DIR = Path("./pharma_chroma_db")
 EMBEDDING_MODEL = "bge-m3"
 LLM_MODEL = "qwen3:8b"  # Swap for e.g. "qwen3:30b" on 32GB+ unified memory Macs
@@ -43,13 +43,13 @@ TOP_K = 4
 
 
 def ensure_pdf_folder() -> list[Path]:
-    """Create the ./pdfs folder if missing and return any PDF files inside."""
+    """Create the ./data folder if missing and return any PDF files inside."""
     PDF_FOLDER.mkdir(parents=True, exist_ok=True)
     return sorted(PDF_FOLDER.rglob("*.pdf"))
 
 
 def build_or_load_vectorstore(rebuild: bool = False) -> Chroma:
-    """Load existing local ChromaDB index or build it from PDFs in ./pdfs."""
+    """Load existing local ChromaDB index or build it from PDFs in ./data."""
     embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
 
     if rebuild and CHROMA_DIR.exists():
@@ -142,7 +142,7 @@ def main():
     parser.add_argument(
         "--rebuild",
         action="store_true",
-        help="Re-index all PDFs in ./pdfs and overwrite the local ChromaDB index.",
+        help="Re-index all PDFs in ./data and overwrite the local ChromaDB index.",
     )
     args = parser.parse_args()
 
