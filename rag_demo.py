@@ -88,12 +88,23 @@ def build_or_load_vectorstore(rebuild: bool = False) -> Chroma:
     print(f"Created {len(chunks)} chunk(s).")
 
     print(f"Embedding and saving to {CHROMA_DIR} using '{EMBEDDING_MODEL}' ...")
-    vectorstore = Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
+    vectorstore = Chroma(
         persist_directory=str(CHROMA_DIR),
+        embedding_function=embeddings,
     )
-    print("Indexing complete!\n")
+
+    BATCH_SIZE = 32  # Small batch keeps Ollama from hitting EOF/OOM
+    total = len(chunks)
+    for i in range(0, total, BATCH_SIZE):
+        batch = chunks[i: i + BATCH_SIZE]
+        # Skip empty/whitespace-only chunks that can break tokenizers
+        batch = [c for c in batch if c.page_content and c.page_content.strip()]
+        if not batch:
+            continue
+        vectorstore.add_documents(batch)
+        print(f"  Indexed {min(i + BATCH_SIZE, total)} / {total} chunks", end="\r")
+
+    print("\nIndexing complete!\n")
     return vectorstore
 
 
