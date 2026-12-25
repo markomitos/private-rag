@@ -23,7 +23,6 @@ python -m pip install -r requirements.txt
 ```bash
 python -m pip install streamlit langchain langchain-community langchain-chroma langchain-ollama chromadb pypdf "cryptography>=3.1"
 ```
-> **Note:** `cryptography>=3.1` is required to read AES-protected PDFs commonly issued by the EMA and FDA.
 
 ### 4. Add your PDFs
 Drop your PDF files (subfolders are supported) into `./data`.
