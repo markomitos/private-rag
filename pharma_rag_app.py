@@ -1,10 +1,12 @@
 """
-Local Confidential Pharma RAG & Extraction Demo — Streamlit Web UI
-------------------------------------------------------------------
-A 100% local Streamlit web interface with two tabs:
+Local Confidential Pharma RAG, Extraction & Comparison Demo — Streamlit Web UI
+------------------------------------------------------------------------------
+A 100% local Streamlit web interface with three tabs:
   1. Document Q&A (RAG) — Chat with your ./data PDFs with [filename.pdf, p. X] citations.
   2. Structured PDF Extraction — Turn regulatory PDFs into clean, downloadable CSV tables
      using pdfplumber + regex metadata + Pydantic structured outputs.
+  3. Document Comparison — Compare two PDF versions (e.g., Draft vs. Final) with a
+     deterministic diff and a structured regulatory change summary.
 
 Zero data leaves your machine.
 
@@ -19,6 +21,7 @@ Quick start:
        streamlit run pharma_rag_app.py
 """
 
+import difflib
 import os
 import re
 import shutil
@@ -57,7 +60,7 @@ PDF_FOLDER.mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------
-# Pydantic Schema for Structured Extraction (Tab 2)
+# Pydantic Schemas (Tab 2 & Tab 3)
 # ---------------------------------------------------------
 class ProductEntry(BaseModel):
     member_state: str = Field(
@@ -91,6 +94,31 @@ class EMAReferralExtraction(BaseModel):
             "List of medicinal product entries found on the page. "
             "Return an empty list if there is no product table on this page."
         ),
+    )
+
+
+class ChangeItem(BaseModel):
+    topic: str = Field(
+        description="Section or topic affected (e.g., Dosages, Timeline, Safety Warning)"
+    )
+    change_type: str = Field(
+        description="One of: Added, Removed, Modified"
+    )
+    summary: str = Field(
+        description="Plain-language summary of what changed between Doc A and Doc B"
+    )
+    compliance_impact: str = Field(
+        description="Low, Medium, or High — whether teams must update SOPs/filings"
+    )
+
+
+class DocComparisonReport(BaseModel):
+    overall_summary: str = Field(
+        description="2-3 sentence executive summary of the differences"
+    )
+    changes: List[ChangeItem] = Field(
+        default_factory=list,
+        description="Key substantive changes found",
     )
 
 
@@ -216,9 +244,10 @@ Question: {question}"""
 # Structured Extraction Helpers (Tab 2)
 # ---------------------------------------------------------
 def extract_ema_header_metadata(pdf_path: str) -> tuple[str, str]:
-    """Deterministically pull procedure_number and legal_basis from page 1."""
+    """Deterministically pull procedure_number and legal_basis from any page."""
     with pdfplumber.open(pdf_path) as pdf:
-        flat_text = re.sub(r"\s+", " ", pdf.pages[0].extract_text() or "")
+        full_text = " ".join((p.extract_text() or "") for p in pdf.pages[:3])
+    flat_text = re.sub(r"\s+", " ", full_text)
 
     proc_match = re.search(r"EMA/REF/\d+", flat_text, re.IGNORECASE)
     procedure_number = proc_match.group(0) if proc_match else ""
@@ -263,7 +292,6 @@ def extract_pdf_to_dataframe(
     with pdfplumber.open(pdf_path) as pdf:
         total_pages = min(max_pages, len(pdf.pages))
 
-    # Deterministic regex extraction for document-level metadata
     doc_procedure_number, doc_legal_basis = extract_ema_header_metadata(pdf_path)
 
     llm = ChatOllama(model=model_name, temperature=0)
@@ -312,6 +340,56 @@ def extract_pdf_to_dataframe(
             progress_bar.progress(i / total_pages)
 
     return pd.DataFrame(all_rows)
+
+
+# ---------------------------------------------------------
+# Document Comparison Helpers (Tab 3)
+# ---------------------------------------------------------
+def extract_pdf_text_pages(pdf_path: str, max_pages: int = 4) -> str:
+    """Extract plain text from the first N pages of a PDF."""
+    with pdfplumber.open(pdf_path) as pdf:
+        pages = pdf.pages[:max_pages]
+        return "\n\n".join(
+            f"[Page {i}]\n{(p.extract_text() or '').strip()}"
+            for i, p in enumerate(pages, start=1)
+        )
+
+
+def quick_line_diff(text_a: str, text_b: str, max_lines: int = 120) -> str:
+    """Deterministic unified diff highlighting exact added/removed lines."""
+    lines_a = text_a.splitlines()
+    lines_b = text_b.splitlines()
+    diff = list(
+        difflib.unified_diff(lines_a, lines_b, fromfile="DOC_A", tofile="DOC_B", lineterm="")
+    )
+    return "\n".join(diff[:max_lines]) if diff else "No line-level differences detected."
+
+
+def compare_pdfs_locally(
+    pdf_a: str,
+    pdf_b: str,
+    max_pages: int,
+    model_name: str,
+) -> tuple[DocComparisonReport, str]:
+    """Run deterministic line diff + local LLM semantic regulatory comparison."""
+    text_a = extract_pdf_text_pages(pdf_a, max_pages=max_pages)
+    text_b = extract_pdf_text_pages(pdf_b, max_pages=max_pages)
+    diff_text = quick_line_diff(text_a, text_b, max_lines=120)
+
+    llm = ChatOllama(model=model_name, temperature=0)
+    structured_llm = llm.with_structured_output(DocComparisonReport)
+
+    prompt = (
+        "You are a pharmaceutical regulatory affairs analyst. Compare DOCUMENT A (older/baseline) "
+        "against DOCUMENT B (newer/updated). Focus ONLY on substantive regulatory, procedural, "
+        "or safety changes—ignore minor formatting or page-number differences. "
+        "Do NOT invent any facts not present in the texts.\n\n"
+        f"DOCUMENT A ({Path(pdf_a).name}):\n{text_a[:6000]}\n\n"
+        f"DOCUMENT B ({Path(pdf_b).name}):\n{text_b[:6000]}"
+    )
+
+    report: DocComparisonReport = structured_llm.invoke(prompt)
+    return report, diff_text
 
 
 # ---------------------------------------------------------
@@ -380,12 +458,14 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# Main Workspace: Two Tabs
+# Main Workspace: Three Tabs
 # ---------------------------------------------------------
 st.title("Confidential Pharma AI Workbench")
-st.caption("Zero external API calls — all RAG search and structured extraction run locally.")
+st.caption("Zero external API calls — RAG, extraction, and document comparison all run locally.")
 
-tab_rag, tab_extract = st.tabs(["Document Q&A (RAG)", "Structured PDF Extraction"])
+tab_rag, tab_extract, tab_compare = st.tabs(
+    ["Document Q&A (RAG)", "Structured PDF Extraction", "Document Comparison"]
+)
 
 # ===== TAB 1: RAG Q&A =====
 with tab_rag:
@@ -481,7 +561,7 @@ with tab_extract:
         pdf_options = {str(p.relative_to(PDF_FOLDER)): p for p in pdf_files}
         default_idx = 0
         for idx, name in enumerate(pdf_options.keys()):
-            if "albendazole" in name.lower() and "annex-i" in name.lower():
+            if "albendazole-article-82-referral-annex-i_en" in name.lower():
                 default_idx = idx
                 break
 
@@ -491,6 +571,7 @@ with tab_extract:
                 "Select PDF to extract from `./data`",
                 options=list(pdf_options.keys()),
                 index=default_idx,
+                key="extract_pdf_select",
             )
         with col2:
             max_pages = st.number_input(
@@ -499,6 +580,7 @@ with tab_extract:
                 max_value=30,
                 value=3,
                 step=1,
+                key="extract_max_pages",
             )
 
         if st.button("Run Structured Extraction", type="primary"):
@@ -537,3 +619,90 @@ with tab_extract:
                 file_name=download_name,
                 mime="text/csv",
             )
+
+# ===== TAB 3: DOCUMENT COMPARISON =====
+with tab_compare:
+    st.subheader("Compare Two Regulatory PDFs (Change Detection)")
+    st.caption(
+        "Combines a deterministic line-by-line diff (`difflib`) with a local LLM "
+        "executive summary and compliance impact table."
+    )
+
+    if len(pdf_files) < 2:
+        st.info("Add at least two PDFs to `./data` to run a comparison.")
+    else:
+        pdf_options = {str(p.relative_to(PDF_FOLDER)): p for p in pdf_files}
+        option_keys = list(pdf_options.keys())
+
+        default_a = 0
+        default_b = 1 if len(option_keys) > 1 else 0
+        for idx, name in enumerate(option_keys):
+            low = name.lower()
+            if "tecovirimat-siga-article-20-procedure-product-information" in low:
+                default_a = idx
+            elif "tecovirimat-siga-product-information-approved-chmp" in low:
+                default_b = idx
+
+        c1, c2, c3 = st.columns([2, 2, 1])
+        with c1:
+            doc_a_label = st.selectbox(
+                "Document A (Baseline / Older)",
+                options=option_keys,
+                index=default_a,
+                key="compare_doc_a",
+            )
+        with c2:
+            doc_b_label = st.selectbox(
+                "Document B (Updated / Newer)",
+                options=option_keys,
+                index=default_b,
+                key="compare_doc_b",
+            )
+        with c3:
+            compare_pages = st.number_input(
+                "Pages to compare",
+                min_value=1,
+                max_value=20,
+                value=4,
+                step=1,
+                key="compare_max_pages",
+            )
+
+        if st.button("Compare Documents", type="primary"):
+            with st.spinner(f"Running diff and analyzing changes with {llm_model}..."):
+                try:
+                    report, diff_text = compare_pdfs_locally(
+                        pdf_a=str(pdf_options[doc_a_label]),
+                        pdf_b=str(pdf_options[doc_b_label]),
+                        max_pages=int(compare_pages),
+                        model_name=llm_model,
+                    )
+                    st.session_state["compare_report"] = report
+                    st.session_state["compare_diff"] = diff_text
+                    st.success("Comparison complete.")
+                except Exception as exc:
+                    st.error(f"Comparison failed: {exc}")
+
+        if "compare_report" in st.session_state:
+            report: DocComparisonReport = st.session_state["compare_report"]
+            diff_text: str = st.session_state.get("compare_diff", "")
+
+            st.markdown("### Executive Summary")
+            st.write(report.overall_summary)
+
+            if report.changes:
+                st.markdown("### Key Substantive Changes")
+                changes_df = pd.DataFrame([c.model_dump() for c in report.changes])
+                st.dataframe(changes_df, use_container_width=True)
+
+                st.download_button(
+                    label="Download Change Report CSV",
+                    data=changes_df.to_csv(index=False).encode("utf-8"),
+                    file_name="regulatory_change_report.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("No substantive changes reported by the model.")
+
+            with st.expander("View Raw Deterministic Line Diff"):
+                st.code(diff_text, language="diff")
