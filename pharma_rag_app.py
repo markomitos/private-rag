@@ -1,10 +1,12 @@
 """
-Local Confidential Pharma RAG Demo — Streamlit Web UI
------------------------------------------------------
-A 100% local Streamlit web interface that wraps your ./data PDF RAG demo.
-Upload PDFs directly in the browser or drop them into ./data/, rebuild the local
-ChromaDB index with one click (batched for large folders), and ask questions with
-inline [filename.pdf, p. X] citations. Zero data leaves your machine.
+Local Confidential Pharma RAG & Extraction Demo — Streamlit Web UI
+------------------------------------------------------------------
+A 100% local Streamlit web interface with two tabs:
+  1. Document Q&A (RAG) — Chat with your ./data PDFs with [filename.pdf, p. X] citations.
+  2. Structured PDF Extraction — Turn regulatory PDFs into clean, downloadable CSV tables
+     using pdfplumber + regex metadata + Pydantic structured outputs.
+
+Zero data leaves your machine.
 
 Quick start:
   1. Ensure Ollama is running locally (https://ollama.com)
@@ -12,15 +14,19 @@ Quick start:
        ollama pull qwen3:8b
        ollama pull bge-m3
   3. Install dependencies:
-       python -m pip install -r requirements.txt
+       python -m pip install -r requirements.txt pdfplumber
   4. Run the web app:
        streamlit run pharma_rag_app.py
 """
 
 import os
+import re
 import shutil
 from pathlib import Path
+from typing import List, Optional
 
+import pandas as pd
+import pdfplumber
 import streamlit as st
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFDirectoryLoader
@@ -28,6 +34,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pydantic import BaseModel, Field
 
 # Default Configuration
 PDF_FOLDER = Path("./data")
@@ -41,8 +48,7 @@ BATCH_SIZE = 32  # Small batch keeps Ollama from hitting EOF/OOM on large PDF se
 
 # Page setup
 st.set_page_config(
-    page_title="Local Pharma RAG Demo",
-    page_icon="💊",
+    page_title="Local Pharma AI Demo",
     layout="wide",
 )
 
@@ -50,6 +56,47 @@ st.set_page_config(
 PDF_FOLDER.mkdir(parents=True, exist_ok=True)
 
 
+# ---------------------------------------------------------
+# Pydantic Schema for Structured Extraction (Tab 2)
+# ---------------------------------------------------------
+class ProductEntry(BaseModel):
+    member_state: str = Field(
+        description=(
+            "The EU/EEA Member State where the product is authorised (from the Member State column). "
+            "Do NOT use the country from the Marketing Authorisation Holder's street address."
+        )
+    )
+    product_name: str = Field(
+        description="Name of the veterinary medicinal product"
+    )
+    marketing_authorisation_holder: str = Field(
+        description="Company name ONLY, without street address, city, or country"
+    )
+    strength: str = Field(
+        description="Normalized strength / concentration (e.g., 19 mg/ml, 100 mg/ml)"
+    )
+    pharmaceutical_form: Optional[str] = Field(
+        default=None,
+        description=(
+            "Short pharmaceutical form only (e.g., Oral suspension). "
+            "Do NOT repeat active substance or target species in parentheses."
+        ),
+    )
+
+
+class EMAReferralExtraction(BaseModel):
+    products: List[ProductEntry] = Field(
+        default_factory=list,
+        description=(
+            "List of medicinal product entries found on the page. "
+            "Return an empty list if there is no product table on this page."
+        ),
+    )
+
+
+# ---------------------------------------------------------
+# Shared Helper Functions
+# ---------------------------------------------------------
 def list_pdf_files() -> list[Path]:
     """Return sorted list of PDFs inside ./data (including subfolders)."""
     return sorted(PDF_FOLDER.rglob("*.pdf"))
@@ -166,10 +213,112 @@ Question: {question}"""
 
 
 # ---------------------------------------------------------
+# Structured Extraction Helpers (Tab 2)
+# ---------------------------------------------------------
+def extract_ema_header_metadata(pdf_path: str) -> tuple[str, str]:
+    """Deterministically pull procedure_number and legal_basis from page 1."""
+    with pdfplumber.open(pdf_path) as pdf:
+        flat_text = re.sub(r"\s+", " ", pdf.pages[0].extract_text() or "")
+
+    proc_match = re.search(r"EMA/REF/\d+", flat_text, re.IGNORECASE)
+    procedure_number = proc_match.group(0) if proc_match else ""
+
+    legal_match = re.search(
+        r"Article\s+\d+(?:\(\d+\))?\s+of\s+(?:Regulation|Directive)\s+\(EU\)\s+\d+/\d+",
+        flat_text,
+        re.IGNORECASE,
+    )
+    legal_basis = legal_match.group(0) if legal_match else ""
+
+    return procedure_number, legal_basis
+
+
+def read_page_with_tables(pdf_path: str, page_index: int) -> str:
+    """Read a PDF page while preserving header text AND table column boundaries."""
+    with pdfplumber.open(pdf_path) as pdf:
+        page = pdf.pages[page_index]
+        raw_text = page.extract_text() or ""
+        tables = page.extract_tables()
+        if tables:
+            md_blocks = []
+            for table in tables:
+                rows = []
+                for row in table:
+                    cleaned = [(cell or "").replace("\n", " ").strip() for cell in row]
+                    if any(cleaned):
+                        rows.append("| " + " | ".join(cleaned) + " |")
+                md_blocks.append("\n".join(rows))
+            return f"HEADER/TEXT:\n{raw_text}\n\nTABLES:\n" + "\n\n".join(md_blocks)
+        return raw_text
+
+
+def extract_pdf_to_dataframe(
+    pdf_path: str,
+    max_pages: int,
+    model_name: str,
+    progress_bar=None,
+    status_text=None,
+) -> pd.DataFrame:
+    """Extract structured product entries from a PDF into a clean DataFrame."""
+    with pdfplumber.open(pdf_path) as pdf:
+        total_pages = min(max_pages, len(pdf.pages))
+
+    # Deterministic regex extraction for document-level metadata
+    doc_procedure_number, doc_legal_basis = extract_ema_header_metadata(pdf_path)
+
+    llm = ChatOllama(model=model_name, temperature=0)
+    structured_llm = llm.with_structured_output(EMAReferralExtraction)
+
+    all_rows = []
+
+    for i in range(1, total_pages + 1):
+        if status_text:
+            status_text.text(f"Extracting structured data from page {i}/{total_pages}...")
+        page_text = read_page_with_tables(pdf_path, i - 1)
+
+        prompt = (
+            "Extract every medicinal product entry from the following PDF page text.\n"
+            "- For marketing_authorisation_holder, include ONLY the company name (drop addresses).\n"
+            "- For pharmaceutical_form, keep it short (e.g., 'Oral suspension').\n"
+            "- If no products are listed on this page, return an empty products list.\n"
+            "- CRITICAL: member_state is the country where the product is authorised "
+            "(matching the language of product_name if unsure). NEVER take the country from "
+            "the MAH's postal address (e.g., Barcelona, Spain belongs to the company address, "
+            "NOT member_state).\n"
+            "- Do NOT invent or guess any values.\n\n"
+            f"PAGE TEXT:\n{page_text}"
+        )
+
+        result: EMAReferralExtraction = structured_llm.invoke(prompt)
+
+        for item in result.products:
+            if not item.product_name or not item.product_name.strip():
+                continue
+
+            all_rows.append(
+                {
+                    "page": i,
+                    "procedure_number": doc_procedure_number,
+                    "legal_basis": doc_legal_basis,
+                    "member_state": (item.member_state or "").strip(),
+                    "product_name": item.product_name.strip(),
+                    "mah": (item.marketing_authorisation_holder or "").strip(),
+                    "strength": (item.strength or "").strip(),
+                    "pharmaceutical_form": (item.pharmaceutical_form or "").strip(),
+                }
+            )
+
+        if progress_bar:
+            progress_bar.progress(i / total_pages)
+
+    return pd.DataFrame(all_rows)
+
+
+# ---------------------------------------------------------
 # Sidebar: Documents, Models & Indexing
 # ---------------------------------------------------------
 with st.sidebar:
-    st.title("💊 Pharma RAG Control")
+    st.title("Pharma AI Control")
     st.caption("100% local execution via Ollama & ChromaDB")
 
     st.subheader("1. Local Models")
@@ -201,13 +350,13 @@ with st.sidebar:
     st.write(f"**Files in `./data` ({len(pdf_files)}):**")
     if pdf_files:
         for p in pdf_files[:15]:
-            st.text(f"• {p.relative_to(PDF_FOLDER)}")
+            st.text(f"- {p.relative_to(PDF_FOLDER)}")
         if len(pdf_files) > 15:
             st.caption(f"...and {len(pdf_files) - 15} more PDF(s).")
     else:
         st.info("No PDFs yet. Upload above or drop files into `./data`.")
 
-    if st.button("🔄 Rebuild Index", use_container_width=True, type="primary"):
+    if st.button("Rebuild Index", use_container_width=True, type="primary"):
         progress_bar = st.progress(0)
         status_text = st.empty()
         ok, msg = rebuild_index(embedding_model, progress_bar, status_text)
@@ -220,93 +369,171 @@ with st.sidebar:
 
     index_ready = CHROMA_DIR.exists() and any(CHROMA_DIR.iterdir())
     if index_ready:
-        st.caption("✅ Local ChromaDB index is ready.")
+        st.caption("Local ChromaDB index is ready.")
     else:
-        st.caption("⚠️ No index built yet. Click **Rebuild Index**.")
+        st.caption("No index built yet. Click **Rebuild Index**.")
 
     st.divider()
     if st.button("Clear Chat History", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
 
+
 # ---------------------------------------------------------
-# Main Chat Area
+# Main Workspace: Two Tabs
 # ---------------------------------------------------------
-st.title("Confidential Pharma Document Q&A")
-st.caption(
-    "Answers are grounded strictly in your local `./data` folder with inline "
-    "`[filename.pdf, p. X]` citations. Zero external API calls."
-)
+st.title("Confidential Pharma AI Workbench")
+st.caption("Zero external API calls — all RAG search and structured extraction run locally.")
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+tab_rag, tab_extract = st.tabs(["Document Q&A (RAG)", "Structured PDF Extraction"])
 
-# Render previous chat messages
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        if msg.get("sources"):
-            with st.expander("View retrieved source excerpts"):
-                for s in msg["sources"]:
-                    st.markdown(f"**[{s['filename']}, p. {s['page']}]**")
-                    st.text(s["snippet"])
+# ===== TAB 1: RAG Q&A =====
+with tab_rag:
+    st.caption(
+        "Answers are grounded strictly in your local `./data` folder with inline "
+        "`[filename.pdf, p. X]` citations."
+    )
 
-# Handle new question
-if prompt_text := st.chat_input("Ask a question about your SOPs or PDFs..."):
-    st.session_state.messages.append({"role": "user", "content": prompt_text})
-    with st.chat_message("user"):
-        st.markdown(prompt_text)
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
 
-    with st.chat_message("assistant"):
-        vectorstore = load_vectorstore(embedding_model)
-        if vectorstore is None:
-            reply = (
-                "No local index found yet. Add PDFs in the sidebar and click "
-                "**Rebuild Index** first."
-            )
-            st.warning(reply)
-            st.session_state.messages.append({"role": "assistant", "content": reply})
-        else:
-            with st.spinner(f"Searching PDFs and querying {llm_model}..."):
-                try:
-                    answer, retrieved_docs = ask_question(
-                        vectorstore=vectorstore,
-                        question=prompt_text,
-                        llm_model=llm_model,
-                        top_k=top_k,
-                    )
-                    st.markdown(answer)
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if msg.get("sources"):
+                with st.expander("View retrieved source excerpts"):
+                    for s in msg["sources"]:
+                        st.markdown(f"**[{s['filename']}, p. {s['page']}]**")
+                        st.text(s["snippet"])
 
-                    sources_meta = []
-                    for d in retrieved_docs:
-                        fname = os.path.basename(d.metadata.get("source", "unknown.pdf"))
-                        page_raw = d.metadata.get("page", 0)
-                        display_page = page_raw + 1 if isinstance(page_raw, int) else page_raw
-                        sources_meta.append(
+    if prompt_text := st.chat_input("Ask a question about your SOPs or PDFs..."):
+        st.session_state.messages.append({"role": "user", "content": prompt_text})
+        with st.chat_message("user"):
+            st.markdown(prompt_text)
+
+        with st.chat_message("assistant"):
+            vectorstore = load_vectorstore(embedding_model)
+            if vectorstore is None:
+                reply = (
+                    "No local index found yet. Add PDFs in the sidebar and click "
+                    "**Rebuild Index** first."
+                )
+                st.warning(reply)
+                st.session_state.messages.append({"role": "assistant", "content": reply})
+            else:
+                with st.spinner(f"Searching PDFs and querying {llm_model}..."):
+                    try:
+                        answer, retrieved_docs = ask_question(
+                            vectorstore=vectorstore,
+                            question=prompt_text,
+                            llm_model=llm_model,
+                            top_k=top_k,
+                        )
+                        st.markdown(answer)
+
+                        sources_meta = []
+                        for d in retrieved_docs:
+                            fname = os.path.basename(d.metadata.get("source", "unknown.pdf"))
+                            page_raw = d.metadata.get("page", 0)
+                            display_page = (
+                                page_raw + 1 if isinstance(page_raw, int) else page_raw
+                            )
+                            sources_meta.append(
+                                {
+                                    "filename": fname,
+                                    "page": display_page,
+                                    "snippet": d.page_content[:500]
+                                    + ("..." if len(d.page_content) > 500 else ""),
+                                }
+                            )
+
+                        if sources_meta:
+                            with st.expander("View retrieved source excerpts"):
+                                for s in sources_meta:
+                                    st.markdown(f"**[{s['filename']}, p. {s['page']}]**")
+                                    st.text(s["snippet"])
+
+                        st.session_state.messages.append(
                             {
-                                "filename": fname,
-                                "page": display_page,
-                                "snippet": d.page_content[:500]
-                                + ("..." if len(d.page_content) > 500 else ""),
+                                "role": "assistant",
+                                "content": answer,
+                                "sources": sources_meta,
                             }
                         )
+                    except Exception as exc:
+                        err_msg = f"Error running local query: {exc}"
+                        st.error(err_msg)
+                        st.session_state.messages.append(
+                            {"role": "assistant", "content": err_msg}
+                        )
 
-                    if sources_meta:
-                        with st.expander("View retrieved source excerpts"):
-                            for s in sources_meta:
-                                st.markdown(f"**[{s['filename']}, p. {s['page']}]**")
-                                st.text(s["snippet"])
+# ===== TAB 2: STRUCTURED PDF EXTRACTION =====
+with tab_extract:
+    st.subheader("Extract Regulatory PDF -> Structured CSV")
+    st.caption(
+        "Uses deterministic regex for header metadata, `pdfplumber` for table columns, "
+        "and Pydantic schema enforcement on your local Ollama model."
+    )
 
-                    st.session_state.messages.append(
-                        {
-                            "role": "assistant",
-                            "content": answer,
-                            "sources": sources_meta,
-                        }
-                    )
-                except Exception as exc:
-                    err_msg = f"Error running local query: {exc}"
-                    st.error(err_msg)
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": err_msg}
-                    )
+    if not pdf_files:
+        st.info("No PDFs found in `./data`. Upload a PDF in the sidebar first.")
+    else:
+        pdf_options = {str(p.relative_to(PDF_FOLDER)): p for p in pdf_files}
+        default_idx = 0
+        for idx, name in enumerate(pdf_options.keys()):
+            if "albendazole" in name.lower() and "annex-i" in name.lower():
+                default_idx = idx
+                break
+
+        col1, col2 = st.columns([3, 1])
+        with col1:
+            selected_label = st.selectbox(
+                "Select PDF to extract from `./data`",
+                options=list(pdf_options.keys()),
+                index=default_idx,
+            )
+        with col2:
+            max_pages = st.number_input(
+                "Pages to process",
+                min_value=1,
+                max_value=30,
+                value=3,
+                step=1,
+            )
+
+        if st.button("Run Structured Extraction", type="primary"):
+            selected_pdf = pdf_options[selected_label]
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            try:
+                df = extract_pdf_to_dataframe(
+                    pdf_path=str(selected_pdf),
+                    max_pages=int(max_pages),
+                    model_name=llm_model,
+                    progress_bar=progress_bar,
+                    status_text=status_text,
+                )
+                status_text.empty()
+                st.session_state["extracted_df"] = df
+                st.session_state["extracted_source"] = Path(selected_label).stem
+                if df.empty:
+                    st.warning("No product entries found in the selected pages.")
+                else:
+                    st.success(f"Extracted {len(df)} clean product row(s).")
+            except Exception as exc:
+                status_text.empty()
+                progress_bar.empty()
+                st.error(f"Extraction failed: {exc}")
+
+        if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
+            df = st.session_state["extracted_df"]
+            st.dataframe(df, use_container_width=True)
+
+            csv_bytes = df.to_csv(index=False).encode("utf-8")
+            download_name = f"{st.session_state.get('extracted_source', 'extracted')}_products.csv"
+            st.download_button(
+                label="Download CSV",
+                data=csv_bytes,
+                file_name=download_name,
+                mime="text/csv",
+            )
