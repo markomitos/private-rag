@@ -1,7 +1,7 @@
 """
-Local Confidential Pharma RAG, Extraction, Comparison, Eval & Privacy Demo — Streamlit Web UI
-----------------------------------------------------------------------------------------------
-A 100% local Streamlit web interface with five tabs:
+Local Confidential Pharma AI Workbench — Streamlit Web UI
+---------------------------------------------------------
+A 100% local Streamlit web interface with six tabs:
   1. Document Q&A (RAG) — Chat with your ./data PDFs with [filename.pdf, p. X] citations.
   2. Structured PDF Extraction — Turn regulatory PDFs into clean, downloadable CSV tables
      using pdfplumber + regex metadata + Pydantic structured outputs.
@@ -11,6 +11,8 @@ A 100% local Streamlit web interface with five tabs:
      out-of-scope refusal guards) against the local ChromaDB index.
   5. Privacy Guardrails — Redact PII and confidential pharma identifiers deterministically
      before sending text to the LLM, with optional local token restoration.
+  6. Agent Workflow — Multi-step local tool-calling agent (ChromaDB search, FDA penalty
+     calculator, and internal escalation email drafter).
 
 Zero data leaves your machine.
 
@@ -38,8 +40,10 @@ import pdfplumber
 import streamlit as st
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFDirectoryLoader
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
+from langchain_core.tools import tool
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel, Field
@@ -567,6 +571,103 @@ def restore_tokens(text: str, token_map: Dict[str, str]) -> str:
 
 
 # ---------------------------------------------------------
+# Agent Workflow Helpers (Tab 6)
+# ---------------------------------------------------------
+@tool
+def calculate_fda_penalty(days_uncorrected: int, daily_rate: float = 10000.0) -> str:
+    """
+    Calculate the maximum statutory FDA civil money penalty in USD.
+    Uses a base proceeding penalty (default $10,000) plus daily_rate for each day
+    the violation remains uncorrected past the 30-day window.
+    """
+    base_penalty = 10000.0
+    if days_uncorrected < 0:
+        days_uncorrected = 0
+    total = base_penalty + (days_uncorrected * daily_rate)
+    return (
+        f"Base penalty: ${base_penalty:,.2f}\n"
+        f"Days past 30-day window: {days_uncorrected}\n"
+        f"Daily rate: ${daily_rate:,.2f}\n"
+        f"Total statutory maximum: ${total:,.2f}"
+    )
+
+
+@tool
+def draft_compliance_email(recipient: str, subject: str, key_points: str) -> str:
+    """Format a ready-to-review internal compliance escalation email draft (does NOT send)."""
+    return (
+        f"--- DRAFT EMAIL (HUMAN REVIEW REQUIRED) ---\n"
+        f"To: {recipient}\n"
+        f"Subject: {subject}\n\n"
+        f"Hello,\n\n"
+        f"Please review the following regulatory compliance update:\n\n"
+        f"{key_points}\n\n"
+        f"Best regards,\n"
+        f"Local Pharma Compliance Assistant\n"
+        f"--- END DRAFT ---"
+    )
+
+
+def run_pharma_agent(
+    user_query: str,
+    model_name: str,
+    embedding_model: str,
+    top_k: int,
+    max_steps: int = 5,
+) -> tuple[str, list[dict]]:
+    """Run a local multi-step tool-calling compliance agent."""
+    @tool
+    def search_regulatory_docs(query: str) -> str:
+        """Search the local confidential EMA/FDA PDF index (ChromaDB) for facts and citations."""
+        vectorstore = load_vectorstore(embedding_model)
+        if vectorstore is None:
+            return "ERROR: Local ChromaDB index not found. Click Rebuild Index first."
+        docs = vectorstore.as_retriever(search_kwargs={"k": top_k}).invoke(query)
+        return format_docs(docs) if docs else "No relevant documents found."
+
+    tools = [search_regulatory_docs, calculate_fda_penalty, draft_compliance_email]
+    tool_map = {t.name: t for t in tools}
+
+    llm = ChatOllama(model=model_name, temperature=0).bind_tools(tools)
+    messages = [
+        SystemMessage(
+            content=(
+                "You are a strict local pharmaceutical compliance agent. "
+                "Use the provided tools when you need facts from documents, exact math, "
+                "or a formatted email draft. Always cite document sources as [filename.pdf, p. X]. "
+                "Never invent regulatory facts."
+            )
+        ),
+        HumanMessage(content=user_query),
+    ]
+
+    trace = []
+    for step in range(1, max_steps + 1):
+        response = llm.invoke(messages)
+        messages.append(response)
+
+        if not response.tool_calls:
+            return response.content, trace
+
+        for tc in response.tool_calls:
+            name = tc["name"]
+            args = tc["args"]
+            tool_fn = tool_map.get(name)
+            result = tool_fn.invoke(args) if tool_fn else f"Unknown tool: {name}"
+            trace.append(
+                {
+                    "step": step,
+                    "tool": name,
+                    "args": str(args),
+                    "result": str(result),
+                }
+            )
+            messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
+
+    return "Reached maximum agent steps without a final answer.", trace
+
+
+# ---------------------------------------------------------
 # Sidebar: Documents, Models & Indexing
 # ---------------------------------------------------------
 with st.sidebar:
@@ -632,18 +733,19 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# Main Workspace: Five Tabs
+# Main Workspace: Six Tabs
 # ---------------------------------------------------------
 st.title("Confidential Pharma AI Workbench")
-st.caption("Zero external API calls — RAG, extraction, comparison, evals, and privacy redaction all run locally.")
+st.caption("Zero external API calls — all RAG, extraction, comparison, evals, privacy redaction, and agent workflows run locally.")
 
-tab_rag, tab_extract, tab_compare, tab_eval, tab_privacy = st.tabs(
+tab_rag, tab_extract, tab_compare, tab_eval, tab_privacy, tab_agent = st.tabs(
     [
         "Document Q&A (RAG)",
         "Structured PDF Extraction",
         "Document Comparison",
         "AI Evals",
         "Privacy Guardrails",
+        "Agent Workflow",
     ]
 )
 
@@ -1039,3 +1141,53 @@ with tab_privacy:
 
             st.markdown("### Locally Restored Output")
             st.write(st.session_state["privacy_llm_restored"])
+
+# ===== TAB 6: AGENT WORKFLOW =====
+with tab_agent:
+    st.subheader("Multi-Step Compliance Agent (Local Tool Calling)")
+    st.caption(
+        "Gives your local Ollama model three deterministic tools: "
+        "`search_regulatory_docs`, `calculate_fda_penalty`, and `draft_compliance_email`."
+    )
+
+    default_agent_prompt = (
+        "Check our FDA ClinicalTrials.gov guidance for the statutory maximum daily civil money "
+        "penalty after the 30-day period. Then calculate the total maximum penalty if a violation "
+        "goes uncorrected for 15 extra days. Finally, draft an internal escalation email to "
+        "qa-director@company.com summarizing the exposure with the citation."
+    )
+
+    agent_prompt = st.text_area(
+        "Agent task",
+        value=default_agent_prompt,
+        height=120,
+        key="agent_prompt_input",
+    )
+
+    if st.button("Run Agent Workflow", type="primary"):
+        if not agent_prompt.strip():
+            st.warning("Enter a task for the agent.")
+        else:
+            with st.spinner(f"Running tool-calling agent on {llm_model}..."):
+                try:
+                    final_answer, trace = run_pharma_agent(
+                        user_query=agent_prompt,
+                        model_name=llm_model,
+                        embedding_model=embedding_model,
+                        top_k=top_k,
+                    )
+                    st.session_state["agent_answer"] = final_answer
+                    st.session_state["agent_trace"] = trace
+                except Exception as exc:
+                    st.error(f"Agent execution failed: {exc}")
+
+    if "agent_answer" in st.session_state:
+        trace = st.session_state.get("agent_trace", [])
+        if trace:
+            with st.expander(f"View Tool Call Trace ({len(trace)} step(s))", expanded=True):
+                for item in trace:
+                    st.markdown(f"**Step {item['step']}: `{item['tool']}`**")
+                    st.code(f"Args: {item['args']}\n\nResult:\n{item['result'][:1000]}", language="text")
+
+        st.markdown("### Final Agent Response")
+        st.markdown(st.session_state["agent_answer"])
