@@ -1,7 +1,7 @@
 """
-Local Confidential Pharma RAG, Extraction, Comparison & Eval Demo — Streamlit Web UI
--------------------------------------------------------------------------------------
-A 100% local Streamlit web interface with four tabs:
+Local Confidential Pharma RAG, Extraction, Comparison, Eval & Privacy Demo — Streamlit Web UI
+----------------------------------------------------------------------------------------------
+A 100% local Streamlit web interface with five tabs:
   1. Document Q&A (RAG) — Chat with your ./data PDFs with [filename.pdf, p. X] citations.
   2. Structured PDF Extraction — Turn regulatory PDFs into clean, downloadable CSV tables
      using pdfplumber + regex metadata + Pydantic structured outputs.
@@ -9,6 +9,8 @@ A 100% local Streamlit web interface with four tabs:
      deterministic diff and a structured regulatory change summary.
   4. AI Evals — Run an automated golden test suite (grounded accuracy, citations, and
      out-of-scope refusal guards) against the local ChromaDB index.
+  5. Privacy Guardrails — Redact PII and confidential pharma identifiers deterministically
+     before sending text to the LLM, with optional local token restoration.
 
 Zero data leaves your machine.
 
@@ -27,8 +29,9 @@ import difflib
 import os
 import re
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import pdfplumber
@@ -99,6 +102,16 @@ GOLDEN_TESTS = [
     },
 ]
 
+# Ordered regex patterns for Privacy Guardrails (Tab 5)
+PII_PATTERNS: List[Tuple[str, str]] = [
+    ("EMAIL", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),
+    ("PHONE", r"\b(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{3,4}\b"),
+    ("SUBJECT_ID", r"\b(?:SUBJ|PAT|PT)-\d{3,8}\b"),
+    ("DOB", r"\b(?:DOB|Date of Birth)\s*[:\-]?\s*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b"),
+    ("INTERNAL_CODE", r"\b(?:CPD|CMP|MK|BNT)-[A-Z0-9]{2,6}(?:-\d{1,4})?\b"),
+    ("PATIENT_NAME", r"(?i)\b(?:patient|subject|dr\.?)\s+([A-Z][a-z]+\s+[A-Z][a-z]+)\b"),
+]
+
 # Page setup
 st.set_page_config(
     page_title="Local Pharma AI Demo",
@@ -110,7 +123,7 @@ PDF_FOLDER.mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------
-# Pydantic Schemas (Tab 2 & Tab 3)
+# Data Structures & Pydantic Schemas (Tabs 2, 3 & 5)
 # ---------------------------------------------------------
 class ProductEntry(BaseModel):
     member_state: str = Field(
@@ -170,6 +183,13 @@ class DocComparisonReport(BaseModel):
         default_factory=list,
         description="Key substantive changes found",
     )
+
+
+@dataclass
+class RedactionResult:
+    sanitized_text: str
+    redacted_counts: Dict[str, int] = field(default_factory=dict)
+    token_map: Dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------
@@ -503,6 +523,50 @@ def run_rag_eval_suite(
 
 
 # ---------------------------------------------------------
+# Privacy Guardrails Helpers (Tab 5)
+# ---------------------------------------------------------
+def redact_sensitive_text(text: str) -> RedactionResult:
+    """Deterministically mask PII and confidential pharma IDs with reversible tokens."""
+    sanitized = text
+    counts: Dict[str, int] = {}
+    token_map: Dict[str, str] = {}
+    counters: Dict[str, int] = {}
+
+    for label, pattern in PII_PATTERNS:
+        def _replace(match: re.Match, lbl: str = label) -> str:
+            original = match.group(0)
+            if lbl == "PATIENT_NAME" and match.lastindex:
+                name = match.group(1)
+                counters[lbl] = counters.get(lbl, 0) + 1
+                token = f"[{lbl}_{counters[lbl]}]"
+                counts[lbl] = counts.get(lbl, 0) + 1
+                token_map[token] = name
+                return original.replace(name, token)
+
+            counters[lbl] = counters.get(lbl, 0) + 1
+            token = f"[{lbl}_{counters[lbl]}]"
+            counts[lbl] = counts.get(lbl, 0) + 1
+            token_map[token] = original
+            return token
+
+        sanitized = re.sub(pattern, _replace, sanitized)
+
+    return RedactionResult(
+        sanitized_text=sanitized,
+        redacted_counts=counts,
+        token_map=token_map,
+    )
+
+
+def restore_tokens(text: str, token_map: Dict[str, str]) -> str:
+    """Restore original values locally AFTER the LLM responds."""
+    restored = text
+    for token, original in token_map.items():
+        restored = restored.replace(token, original)
+    return restored
+
+
+# ---------------------------------------------------------
 # Sidebar: Documents, Models & Indexing
 # ---------------------------------------------------------
 with st.sidebar:
@@ -568,17 +632,18 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# Main Workspace: Four Tabs
+# Main Workspace: Five Tabs
 # ---------------------------------------------------------
 st.title("Confidential Pharma AI Workbench")
-st.caption("Zero external API calls — RAG, extraction, comparison, and evals all run locally.")
+st.caption("Zero external API calls — RAG, extraction, comparison, evals, and privacy redaction all run locally.")
 
-tab_rag, tab_extract, tab_compare, tab_eval = st.tabs(
+tab_rag, tab_extract, tab_compare, tab_eval, tab_privacy = st.tabs(
     [
         "Document Q&A (RAG)",
         "Structured PDF Extraction",
         "Document Comparison",
         "AI Evals",
+        "Privacy Guardrails",
     ]
 )
 
@@ -895,3 +960,82 @@ with tab_eval:
             file_name="eval_results.csv",
             mime="text/csv",
         )
+
+# ===== TAB 5: PRIVACY GUARDRAILS =====
+with tab_privacy:
+    st.subheader("Pre-LLM Privacy Guardrails & PII Redaction")
+    st.caption(
+        "Deterministically masks emails, phone numbers, subject IDs, DOBs, internal compound "
+        "codes, and patient/doctor names with reversible tokens BEFORE the LLM sees the text."
+    )
+
+    default_note = (
+        "Patient John Smith (SUBJ-40921, DOB: 04/12/1984) reported mild nausea "
+        "after receiving Compound MK-3475 during Phase II follow-up. "
+        "Notify Dr. Elena Rostova at e.rostova@sponsor-pharma.com or +41-44-555-0192."
+    )
+
+    raw_input = st.text_area(
+        "Input text (clinical note, email, or query containing sensitive data)",
+        value=default_note,
+        height=120,
+        key="privacy_raw_input",
+    )
+
+    privacy_instruction = st.text_input(
+        "Instruction for local LLM",
+        value="Summarize the following clinical note concisely in 2 sentences, preserving all bracketed placeholder tokens exactly as written.",
+        key="privacy_instruction",
+    )
+
+    if st.button("Redact & Run Local LLM", type="primary"):
+        if not raw_input.strip():
+            st.warning("Enter some text to test redaction.")
+        else:
+            redaction = redact_sensitive_text(raw_input)
+            st.session_state["privacy_result"] = redaction
+            with st.spinner(f"Querying {llm_model} with redacted text only..."):
+                try:
+                    llm = ChatOllama(model=llm_model, temperature=0)
+                    response = llm.invoke(
+                        f"{privacy_instruction}\n\n{redaction.sanitized_text}"
+                    )
+                    st.session_state["privacy_llm_raw"] = response.content
+                    st.session_state["privacy_llm_restored"] = restore_tokens(
+                        response.content, redaction.token_map
+                    )
+                except Exception as exc:
+                    st.error(f"Local LLM call failed: {exc}")
+
+    if "privacy_result" in st.session_state:
+        redaction: RedactionResult = st.session_state["privacy_result"]
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.markdown("**Redacted Text Sent to LLM**")
+            st.text_area(
+                label="Redacted Text Sent to LLM",
+                value=redaction.sanitized_text,
+                height=250,
+                label_visibility="collapsed",
+                key="privacy_redacted_preview",
+            )
+        with col_b:
+            st.markdown("**Redaction Audit Counts**")
+            if redaction.redacted_counts:
+                audit_df = pd.DataFrame(
+                    [
+                        {"category": k, "count": v}
+                        for k, v in redaction.redacted_counts.items()
+                    ]
+                )
+                st.dataframe(audit_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("No sensitive patterns detected.")
+
+        if "privacy_llm_raw" in st.session_state:
+            st.markdown("### LLM Output (No PII Exposed)")
+            st.write(st.session_state["privacy_llm_raw"])
+
+            st.markdown("### Locally Restored Output")
+            st.write(st.session_state["privacy_llm_restored"])
