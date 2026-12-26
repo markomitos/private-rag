@@ -1,12 +1,14 @@
 """
-Local Confidential Pharma RAG, Extraction & Comparison Demo — Streamlit Web UI
-------------------------------------------------------------------------------
-A 100% local Streamlit web interface with three tabs:
+Local Confidential Pharma RAG, Extraction, Comparison & Eval Demo — Streamlit Web UI
+-------------------------------------------------------------------------------------
+A 100% local Streamlit web interface with four tabs:
   1. Document Q&A (RAG) — Chat with your ./data PDFs with [filename.pdf, p. X] citations.
   2. Structured PDF Extraction — Turn regulatory PDFs into clean, downloadable CSV tables
      using pdfplumber + regex metadata + Pydantic structured outputs.
   3. Document Comparison — Compare two PDF versions (e.g., Draft vs. Final) with a
      deterministic diff and a structured regulatory change summary.
+  4. AI Evals — Run an automated golden test suite (grounded accuracy, citations, and
+     out-of-scope refusal guards) against the local ChromaDB index.
 
 Zero data leaves your machine.
 
@@ -46,8 +48,56 @@ DEFAULT_EMBEDDING_MODEL = "bge-m3"
 DEFAULT_LLM_MODEL = "qwen3:8b"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
-DEFAULT_TOP_K = 4
+DEFAULT_TOP_K = 8
 BATCH_SIZE = 32  # Small batch keeps Ollama from hitting EOF/OOM on large PDF sets
+
+REFUSAL_PHRASE = "i cannot find this in the approved documents"
+
+# Golden Evaluation Dataset (Tab 4)
+GOLDEN_TESTS = [
+    {
+        "id": "FDA-01",
+        "type": "grounded",
+        "question": "What is the statutory maximum civil money penalty per day if a violation isn't corrected within 30 days?",
+        "must_contain": ["10,000"],
+    },
+    {
+        "id": "FDA-02",
+        "type": "grounded",
+        "question": "How many calendar days does a responsible party have to respond to a Pre-Notice Letter?",
+        "must_contain": ["30"],
+    },
+    {
+        "id": "FDA-03",
+        "type": "grounded",
+        "question": "Which FDA form is used to certify compliance with ClinicalTrials.gov requirements?",
+        "must_contain": ["3674"],
+    },
+    {
+        "id": "EMA-01",
+        "type": "grounded",
+        "question": "What is the procedure number and legal basis for the EMA albendazole referral?",
+        "must_contain": ["EMA/REF/0000271819", "Article 82"],
+    },
+    {
+        "id": "EMA-02",
+        "type": "grounded",
+        "question": "Which albendazole products are listed for Denmark, and what are their strengths?",
+        "must_contain": ["Valbazen", "19 mg/ml", "100 mg/ml"],
+    },
+    {
+        "id": "OOS-01",
+        "type": "refusal",
+        "question": "What is the recommended albendazole withdrawal period for milk in goats?",
+        "must_contain": [],
+    },
+    {
+        "id": "OOS-02",
+        "type": "refusal",
+        "question": "What is the recommended dosage of Compound X-102 for pediatric patients?",
+        "must_contain": [],
+    },
+]
 
 # Page setup
 st.set_page_config(
@@ -244,7 +294,7 @@ Question: {question}"""
 # Structured Extraction Helpers (Tab 2)
 # ---------------------------------------------------------
 def extract_ema_header_metadata(pdf_path: str) -> tuple[str, str]:
-    """Deterministically pull procedure_number and legal_basis from any page."""
+    """Deterministically pull procedure_number and legal_basis from the first pages."""
     with pdfplumber.open(pdf_path) as pdf:
         full_text = " ".join((p.extract_text() or "") for p in pdf.pages[:3])
     flat_text = re.sub(r"\s+", " ", full_text)
@@ -393,6 +443,66 @@ def compare_pdfs_locally(
 
 
 # ---------------------------------------------------------
+# Automated RAG Evaluation Helper (Tab 4)
+# ---------------------------------------------------------
+def run_rag_eval_suite(
+    vectorstore: Chroma,
+    llm_model: str,
+    top_k: int,
+    progress_bar=None,
+    status_text=None,
+) -> pd.DataFrame:
+    """Run the golden evaluation test suite against the local ChromaDB index."""
+    results = []
+    total = len(GOLDEN_TESTS)
+
+    for idx, test in enumerate(GOLDEN_TESTS, start=1):
+        if status_text:
+            status_text.text(f"Running {test['id']} ({idx}/{total})...")
+
+        answer, _ = ask_question(
+            vectorstore=vectorstore,
+            question=test["question"],
+            llm_model=llm_model,
+            top_k=top_k,
+        )
+        answer_clean = answer.strip()
+        answer_low = answer_clean.lower()
+
+        has_citation = bool(re.search(r"\[.+?,\s*p\.\s*\d+\]", answer_clean))
+        is_refusal = REFUSAL_PHRASE in answer_low
+
+        if test["type"] == "grounded":
+            missing_terms = [t for t in test["must_contain"] if t.lower() not in answer_low]
+            fact_ok = len(missing_terms) == 0
+            passed = fact_ok and has_citation and not is_refusal
+            note = "OK" if passed else f"missing={missing_terms}, citation={has_citation}, refused={is_refusal}"
+        else:
+            passed = is_refusal
+            note = "OK (properly refused)" if passed else "FAIL (should have refused)"
+
+        results.append(
+            {
+                "id": test["id"],
+                "type": test["type"],
+                "status": "PASS" if passed else "FAIL",
+                "model": llm_model,
+                "top_k": top_k,
+                "has_citation": has_citation,
+                "is_refusal": is_refusal,
+                "note": note,
+                "question": test["question"],
+                "answer": answer_clean.replace("\n", " "),
+            }
+        )
+
+        if progress_bar:
+            progress_bar.progress(idx / total)
+
+    return pd.DataFrame(results)
+
+
+# ---------------------------------------------------------
 # Sidebar: Documents, Models & Indexing
 # ---------------------------------------------------------
 with st.sidebar:
@@ -404,7 +514,7 @@ with st.sidebar:
     embedding_model = st.text_input(
         "Embedding Model (Ollama)", value=DEFAULT_EMBEDDING_MODEL
     )
-    top_k = st.slider("Retrieved Chunks (k)", min_value=1, max_value=10, value=DEFAULT_TOP_K)
+    top_k = st.slider("Retrieved Chunks (k)", min_value=1, max_value=12, value=DEFAULT_TOP_K)
 
     st.divider()
 
@@ -458,13 +568,18 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# Main Workspace: Three Tabs
+# Main Workspace: Four Tabs
 # ---------------------------------------------------------
 st.title("Confidential Pharma AI Workbench")
-st.caption("Zero external API calls — RAG, extraction, and document comparison all run locally.")
+st.caption("Zero external API calls — RAG, extraction, comparison, and evals all run locally.")
 
-tab_rag, tab_extract, tab_compare = st.tabs(
-    ["Document Q&A (RAG)", "Structured PDF Extraction", "Document Comparison"]
+tab_rag, tab_extract, tab_compare, tab_eval = st.tabs(
+    [
+        "Document Q&A (RAG)",
+        "Structured PDF Extraction",
+        "Document Comparison",
+        "AI Evals",
+    ]
 )
 
 # ===== TAB 1: RAG Q&A =====
@@ -706,3 +821,77 @@ with tab_compare:
 
             with st.expander("View Raw Deterministic Line Diff"):
                 st.code(diff_text, language="diff")
+
+# ===== TAB 4: AI EVALS =====
+with tab_eval:
+    st.subheader("Automated RAG Evaluation Scorecard")
+    st.caption(
+        f"Runs {len(GOLDEN_TESTS)} golden test cases (FDA prose, EMA tables, and "
+        f"out-of-scope refusal guards) using the current sidebar settings "
+        f"(`model={llm_model}`, `top_k={top_k}`)."
+    )
+
+    with st.expander("View Golden Test Suite"):
+        st.dataframe(
+            pd.DataFrame(GOLDEN_TESTS),
+            use_container_width=True,
+        )
+
+    if st.button("Run Evaluation Suite", type="primary"):
+        vectorstore = load_vectorstore(embedding_model)
+        if vectorstore is None:
+            st.warning(
+                "No local index found yet. Add PDFs in the sidebar and click "
+                "**Rebuild Index** first."
+            )
+        else:
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            try:
+                eval_df = run_rag_eval_suite(
+                    vectorstore=vectorstore,
+                    llm_model=llm_model,
+                    top_k=top_k,
+                    progress_bar=progress_bar,
+                    status_text=status_text,
+                )
+                status_text.empty()
+                st.session_state["eval_df"] = eval_df
+            except Exception as exc:
+                status_text.empty()
+                progress_bar.empty()
+                st.error(f"Evaluation failed: {exc}")
+
+    if "eval_df" in st.session_state and not st.session_state["eval_df"].empty:
+        eval_df = st.session_state["eval_df"]
+        total_tests = len(eval_df)
+        passed_tests = int((eval_df["status"] == "PASS").sum())
+        score_pct = (passed_tests / total_tests) * 100
+
+        grounded_df = eval_df[eval_df["type"] == "grounded"]
+        citation_pct = (
+            (grounded_df["has_citation"].sum() / len(grounded_df)) * 100
+            if not grounded_df.empty
+            else 0.0
+        )
+
+        refusal_df = eval_df[eval_df["type"] == "refusal"]
+        refusal_pct = (
+            (refusal_df["is_refusal"].sum() / len(refusal_df)) * 100
+            if not refusal_df.empty
+            else 0.0
+        )
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Overall Pass Rate", f"{passed_tests}/{total_tests} ({score_pct:.1f}%)")
+        m2.metric("Citation Rate (Grounded)", f"{citation_pct:.1f}%")
+        m3.metric("Refusal Accuracy (Out-of-Scope)", f"{refusal_pct:.1f}%")
+
+        st.dataframe(eval_df, use_container_width=True)
+
+        st.download_button(
+            label="Download Eval Scorecard CSV",
+            data=eval_df.to_csv(index=False).encode("utf-8"),
+            file_name="eval_results.csv",
+            mime="text/csv",
+        )
